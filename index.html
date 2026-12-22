@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpitSpot</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎤</text></svg>">
+<style>
+  [hidden] { display: none !important; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #121212; color: #fff; font-family: system-ui, sans-serif; text-align: center; }
+  header { padding: 12px 16px; border-bottom: 1px solid #333; }
+  #title { font-weight: bold; }
+  #artist { color: #b3b3b3; }
+  #status { color: #ffb84d; }
+  button { padding: 8px 20px; border: 0; border-radius: 20px; background: #1db954; color: #000; font: inherit; font-weight: bold; cursor: pointer; }
+  #logout { position: absolute; top: 12px; right: 16px; padding: 4px 8px; background: none; color: #b3b3b3; font-weight: normal; }
+  #login { margin: auto; padding: 16px; max-width: 600px; }
+  #paste { margin-top: 24px; }
+  #paste input { width: 100%; margin: 12px 0; padding: 10px; border: 1px solid #555; border-radius: 4px; background: #222; color: #fff; font: inherit; }
+  #lyrics { flex: 1; overflow-y: auto; padding: 0 16px; font-size: clamp(24px, 5vw, 48px); font-weight: bold; line-height: 1.3; }
+  #lyrics::before, #lyrics::after { content: ""; display: block; height: 40vh; }
+  #lyrics p { margin: 0 0 .6em; color: #555; white-space: pre-wrap; }
+  #lyrics p.active { color: #aaa; }
+  #lyrics p.active .sung { color: #1db954; transition: color .15s; }
+  #lyrics p.plain { color: #fff; font-size: .6em; }
+</style>
+</head>
+<body>
+<header>
+  <div id="title">SpitSpot</div>
+  <div id="artist"></div>
+  <div id="status" role="status"></div>
+  <button id="resume" hidden>Resume</button>
+  <button id="logout" hidden>Log out</button>
+</header>
+<div id="login" hidden>
+  <button id="open">Log in with Spotify</button>
+  <form id="paste" hidden>
+    After approving, copy the full URL of the page the popup lands on (it may be a 404) and paste it here:
+    <input id="url" required autocomplete="off" placeholder="https://fischman.github.io/SpitSpot?code=...">
+    <button>Continue</button>
+  </form>
+</div>
+<main id="lyrics" hidden></main>
+
+<script>
+"use strict";
+const CLIENT_ID = "1eea064d156d42b1ad5792b457540e70";
+const REDIRECT_URI = "https://fischman.github.io/SpitSpot";
+const POLL_MS = 10_000; // Spotify's quota is unpublished; its own polling example uses 10s.
+const MAX_RATE_LIMITS = 4; // Consecutive 429s before giving up.
+const DURATION_SLACK_S = 2;
+
+const $ = (id) => document.getElementById(id);
+const setStatus = (text) => { $("status").textContent = text; };
+
+// ---- Auth (PKCE) ----
+
+const deployed = (location.origin + location.pathname).replace(/\/$/, "") === REDIRECT_URI;
+let authUrl;
+let popup;
+
+class LoginNeeded extends Error {}
+
+const base64url = (bytes) =>
+  btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const randomString = () => base64url(crypto.getRandomValues(new Uint8Array(48)));
+
+// Built before the click so that window.open() runs directly in the click handler.
+async function prepareLogin() {
+  const verifier = randomString();
+  const state = randomString();
+  sessionStorage.setItem("pending", JSON.stringify({ verifier, state }));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  authUrl = `https://accounts.spotify.com/authorize?${new URLSearchParams({
+    client_id: CLIENT_ID,
+    response_type: "code",
+    redirect_uri: REDIRECT_URI,
+    scope: "user-read-currently-playing",
+    code_challenge_method: "S256",
+    code_challenge: base64url(new Uint8Array(hash)),
+    state,
+  })}`;
+}
+
+async function requestToken(params) {
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const message = `Spotify token request failed (${res.status}): ${data.error_description || data.error || "unknown error"}`;
+    throw data.error === "invalid_grant" ? new LoginNeeded(message) : new Error(message);
+  }
+  localStorage.setItem("SpitSpot-token", JSON.stringify({
+    access: data.access_token,
+    refresh: data.refresh_token ?? params.refresh_token,
+    expiry: Date.now() + data.expires_in * 1000,
+  }));
+  return data.access_token;
+}
+
+// Pass the token that got a 401 as `rejected` to force a refresh.
+// Locked because a refresh can invalidate the refresh token other tabs hold.
+function getToken(rejected) {
+  return navigator.locks.request("SpitSpot-token", () => {
+    const token = JSON.parse(localStorage.getItem("SpitSpot-token"));
+    if (!token) throw new LoginNeeded("");
+    if (token.access !== rejected && Date.now() < token.expiry - 60_000) return token.access;
+    return requestToken({ grant_type: "refresh_token", refresh_token: token.refresh });
+  });
+}
+
+async function finishLogin(url) {
+  const params = new URL(url).searchParams;
+  const { verifier, state } = JSON.parse(sessionStorage.getItem("pending")) ?? {};
+  if (params.has("error")) throw new Error(`Spotify login failed: ${params.get("error")}`);
+  if (!params.has("code")) throw new Error("That URL has no code parameter.");
+  if (!state || params.get("state") !== state) throw new Error("That URL is from a different login attempt.");
+  await requestToken({
+    grant_type: "authorization_code",
+    code: params.get("code"),
+    redirect_uri: REDIRECT_URI,
+    code_verifier: verifier,
+  });
+  sessionStorage.removeItem("pending");
+}
+
+async function showLogin(message) {
+  clearTimeout(pollTimer);
+  // Locked so that an in-flight refresh can't store a new token afterwards.
+  await navigator.locks.request("SpitSpot-token", () => localStorage.removeItem("SpitSpot-token"));
+  showTrack(null);
+  $("title").textContent = "SpitSpot";
+  $("login").hidden = false;
+  $("lyrics").hidden = $("logout").hidden = $("resume").hidden = $("paste").hidden = true;
+  setStatus(message);
+  await prepareLogin();
+}
+
+function showPlayer() {
+  $("login").hidden = $("resume").hidden = true;
+  $("lyrics").hidden = $("logout").hidden = false;
+  setStatus("");
+  poll();
+}
+
+$("open").onclick = () => {
+  if (deployed) {
+    location.href = authUrl;
+    return;
+  }
+  popup = window.open(authUrl, "spotify-auth", "width=500,height=700");
+  popup?.focus(); // A second click reuses the existing window.
+  setStatus(popup ? "" : "The popup was blocked. Allow popups and try again.");
+  $("paste").hidden = false;
+  $("url").focus();
+};
+
+$("paste").onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    await finishLogin($("url").value.trim());
+  } catch (e) {
+    if (e instanceof LoginNeeded) await showLogin(e.message);
+    else setStatus(e.message);
+    return;
+  } finally {
+    $("url").value = "";
+  }
+  popup?.close();
+  showPlayer();
+};
+
+$("logout").onclick = () => showLogin("");
+
+// ---- Playback polling ----
+
+let pollTimer;
+let polling = false;
+let rateLimits = 0;
+let notBefore = 0; // Date.now() before which a rate limit forbids polling.
+let track = null; // {id, name, artist, duration}, duration in ms.
+let playing = false;
+let anchor = 0; // performance.now() at which the track was at position 0.
+
+const position = () => performance.now() - anchor;
+
+async function fetchPlaying() {
+  const get = (token) => fetch("https://api.spotify.com/v1/me/player/currently-playing", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  let token = await getToken();
+  let start = performance.now();
+  let res = await get(token);
+  if (res.status === 401) {
+    token = await getToken(token);
+    start = performance.now();
+    res = await get(token);
+    if (res.status === 401) throw new LoginNeeded("Spotify rejected the login. Please log in again.");
+  }
+  // Assume progress_ms was sampled halfway through the request.
+  return { res, sampledAt: (start + performance.now()) / 2 };
+}
+
+function stopPolling(message) {
+  setStatus(message);
+  $("resume").hidden = false;
+}
+
+// Returns the delay in ms until the next poll, or undefined to stop polling.
+async function update() {
+  const { res, sampledAt } = await fetchPlaying();
+  if ($("lyrics").hidden) return; // Logged out meanwhile.
+  if (res.status === 429) {
+    const { error } = await res.json().catch(() => ({}));
+    const retryAfter = Number(res.headers.get("Retry-After"));
+    if (error?.reason === "QUOTA_EXCEEDED") {
+      stopPolling(`Spotify API quota exceeded.${retryAfter ? ` Try again in ${Math.ceil(retryAfter / 60)} min.` : " Try again later."}`);
+      return;
+    }
+    if (++rateLimits >= MAX_RATE_LIMITS) {
+      stopPolling("Spotify keeps rate-limiting requests.");
+      return;
+    }
+    const seconds = retryAfter || 30;
+    setStatus(`Rate-limited by Spotify; retrying in ${seconds}s.`);
+    return seconds * 1000;
+  }
+  rateLimits = 0;
+  if (res.status === 403) {
+    stopPolling("Spotify refused access (403). Likely causes: this user isn't on the app's allowlist, the app owner isn't Premium, or a scope is missing.");
+    return;
+  }
+  if (!res.ok) throw new Error(`Spotify error ${res.status}.`);
+
+  const data = res.status === 204 ? null : await res.json();
+  setStatus("");
+  const item = data?.currently_playing_type === "track" ? data.item : null;
+  playing = Boolean(item && data.is_playing);
+  anchor = sampledAt - (data?.progress_ms ?? 0);
+  showTrack(item && {
+    id: item.id ?? item.uri,
+    name: item.name,
+    artist: item.artists[0]?.name ?? "",
+    artists: item.artists.map((a) => a.name).join(", "),
+    duration: item.duration_ms,
+  });
+  if (!item) {
+    const what = { ad: "Ad playing", episode: "Podcast playing" }[data?.currently_playing_type];
+    $("title").textContent = what ?? "Nothing playing";
+  }
+  // Also poll just after the track should end, to pick up the next one promptly.
+  return playing ? Math.min(POLL_MS, Math.max(1000, item.duration_ms - position() + 500)) : POLL_MS;
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  if (polling || document.hidden || $("lyrics").hidden || !$("resume").hidden) return;
+  if (Date.now() < notBefore) {
+    pollTimer = setTimeout(poll, notBefore - Date.now());
+    return;
+  }
+  polling = true;
+  let delay = POLL_MS;
+  try {
+    delay = await update();
+  } catch (e) {
+    if (e instanceof LoginNeeded) {
+      await showLogin(e.message);
+      return;
+    }
+    console.error(e);
+    setStatus(`${e.message} Retrying.`);
+  } finally {
+    polling = false;
+  }
+  if (delay === undefined) return;
+  if (rateLimits) notBefore = Date.now() + delay;
+  pollTimer = setTimeout(poll, delay);
+}
+
+$("resume").onclick = () => {
+  rateLimits = 0;
+  showPlayer();
+};
+document.addEventListener("visibilitychange", poll);
+
+// ---- Lyrics ----
+
+let units = []; // Timed pieces of text (words, or whole lines): {time, el, line}.
+let activeLine = null;
+let tickTimer;
+const lyricsCache = new Map(); // Track ID -> LRCLIB record, or null if there is none.
+let lyricsRetryAt = null; // Date.now() after which to retry a failed lyrics fetch.
+
+function showTrack(newTrack) {
+  if (newTrack?.id !== track?.id) {
+    lyricsRetryAt = null;
+    showMessage("");
+    track = newTrack;
+    $("title").textContent = track?.name ?? "";
+    $("artist").textContent = track?.artists ?? "";
+    if (track) loadLyrics();
+  } else if (lyricsRetryAt && Date.now() >= lyricsRetryAt) {
+    loadLyrics();
+  }
+  tick();
+}
+
+function showMessage(text) {
+  showLines([{ words: [{ text }] }], false);
+}
+
+async function lrclib(path, params) {
+  const res = await fetch(`https://lrclib.net/api/${path}?${new URLSearchParams(params)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw Object.assign(new Error(`LRCLIB error ${res.status}.`), { retryAfter: Number(res.headers.get("Retry-After")) });
+  }
+  return res.json();
+}
+
+async function fetchLyrics({ name, artist, duration }) {
+  // LRCLIB entries often lack Spotify's remaster suffixes.
+  const title = name.replace(/ - [^-]*remaster.*$| [([][^)\]]*remaster[^)\]]*[)\]]/i, "");
+  const query = { artist_name: artist, track_name: title };
+  const seconds = duration / 1000;
+  const distance = (r) => Math.abs(r.duration - seconds);
+  const score = (r) => 4 * !!r.syncedLyrics + 2 * (r.trackName.toLowerCase() === title.toLowerCase()) + r.hasWordSync;
+  const [best] = (await lrclib("search", query) ?? [])
+    .filter((r) => distance(r) <= DURATION_SLACK_S)
+    .sort((a, b) => score(b) - score(a) || distance(a) - distance(b));
+  if (best?.syncedLyrics) return best;
+  // Search returns a limited number of results, so ask for this duration specifically.
+  return await lrclib("get", { ...query, duration: Math.round(seconds) }) ?? best ?? null;
+}
+
+async function loadLyrics() {
+  const wanted = track;
+  lyricsRetryAt = null;
+  if (!lyricsCache.has(wanted.id)) {
+    showMessage("Loading lyrics...");
+    try {
+      lyricsCache.set(wanted.id, await fetchLyrics(wanted));
+    } catch (e) {
+      console.error(e);
+      if (track !== wanted) return;
+      lyricsRetryAt = Date.now() + (e.retryAfter || 10) * 1000;
+      showMessage(`Couldn't load lyrics: ${e.message} Retrying.`);
+      return;
+    }
+    if (track !== wanted) return;
+  }
+  const record = lyricsCache.get(wanted.id);
+  const synced = record && (parseWordSync(record) ?? parseLrc(record.syncedLyrics));
+  if (synced?.length) showLines(synced, true);
+  else if (record?.plainLyrics) showMessage(`[not time-synced]\n\n${record.plainLyrics}`);
+  else showMessage(record?.instrumental ? "Instrumental" : "No lyrics found");
+}
+
+// Parses "[mm:ss.xx]text"; a line can have several timestamps.
+function parseLrc(lrc) {
+  return (lrc ?? "").split("\n").flatMap((line) => {
+    const [, stamps, text] = line.match(/^((?:\[\d+:\d+(?:\.\d+)?\])+)(.*)$/) ?? [];
+    return [...(stamps ?? "").matchAll(/\[(\d+):([\d.]+)\]/g)].map(([, min, sec]) => {
+      const time = min * 60_000 + sec * 1000;
+      return { time, words: [{ time, text: text.trim() || "\u266a" }] };
+    });
+  }).sort((a, b) => a.time - b.time);
+}
+
+// Parses the subset of YAML that LRCLIB uses for word-synced lyrics.
+// Returns null if there are none or on anything unexpected, to fall back to line sync.
+function parseWordSync({ hasWordSync, lyricsfile }) {
+  if (!hasWordSync || !lyricsfile) return null;
+  const lines = [];
+  let target;
+  let inLines = false;
+  try {
+    for (const row of lyricsfile.split("\n")) {
+      if (/^\w/.test(row)) inLines = row.startsWith("lines:");
+      if (!inLines) continue;
+      const [, indent, dash, key, value] = row.match(/^( *)(- )?(\w+): ?(.*)$/) ?? [];
+      if (dash && !indent) lines.push(target = { words: [] });
+      else if (dash) lines.at(-1).words.push(target = {});
+      if (key === "text") target.text = parseScalar(value);
+      if (key === "start_ms") target.time = Number(value);
+    }
+  } catch (e) {
+    console.warn("Unparseable word sync:", e);
+    return null;
+  }
+  for (const line of lines) {
+    if (!line.words.length) line.words = [{ time: line.time, text: line.text }];
+  }
+  const valid = lines.every((l) => l.time >= 0 && l.words.every((w) => w.time >= 0 && w.text !== undefined));
+  return valid ? lines : null;
+}
+
+function parseScalar(value) {
+  if (value.startsWith("'")) return value.trim().slice(1, -1).replaceAll("''", "'");
+  if (value.startsWith('"')) return JSON.parse(value);
+  return value;
+}
+
+function showLines(lines, timed) {
+  clearTimeout(tickTimer);
+  units = [];
+  activeLine = null;
+  $("lyrics").replaceChildren(...lines.map(({ words }) => {
+    const line = document.createElement("p");
+    line.classList.toggle("plain", !timed);
+    for (const { time, text } of words) {
+      const el = document.createElement("span");
+      el.textContent = text;
+      line.append(el);
+      if (timed) units.push({ time, el, line });
+    }
+    return line;
+  }));
+  units.sort((a, b) => a.time - b.time);
+  $("lyrics").scrollTop = 0;
+  tick();
+}
+
+// Highlights what has been sung so far, then sleeps until the next word or line.
+function tick() {
+  clearTimeout(tickTimer);
+  const now = position();
+  let current = null;
+  let next;
+  for (const { time, el, line } of units) {
+    const sung = time <= now;
+    el.classList.toggle("sung", sung);
+    if (sung) current = line;
+    else next ??= time;
+  }
+  if (current !== activeLine) {
+    activeLine?.classList.remove("active");
+    current?.classList.add("active");
+    (current ?? units[0].line).scrollIntoView({ behavior: "smooth", block: "center" });
+    activeLine = current;
+  }
+  if (playing && next !== undefined) tickTimer = setTimeout(tick, Math.ceil(next - now));
+}
+
+// ---- Startup ----
+
+async function main() {
+  if (new URLSearchParams(location.search).has("code") || new URLSearchParams(location.search).has("error")) {
+    if (!sessionStorage.getItem("pending")) {
+      // Login was started from a dev copy of the page, which needs this URL.
+      setStatus("Copy this page's full URL and paste it into the SpitSpot page you logged in from.");
+      return;
+    }
+    const url = location.href;
+    history.replaceState(null, "", location.pathname);
+    try {
+      await finishLogin(url);
+    } catch (e) {
+      await showLogin(e.message);
+      return;
+    }
+  }
+  if (localStorage.getItem("SpitSpot-token")) showPlayer();
+  else await showLogin("");
+}
+main();
+</script>
+</body>
+</html>
