@@ -116,9 +116,10 @@ function getToken(rejected) {
 async function finishLogin(url) {
   const params = new URL(url).searchParams;
   const { verifier, state } = JSON.parse(sessionStorage.getItem("pending")) ?? {};
+  // Checked first because without a valid state, anyone could have written the other parameters.
+  if (!state || params.get("state") !== state) throw new Error("That URL is from a different login attempt.");
   if (params.has("error")) throw new Error(`Spotify login failed: ${params.get("error")}`);
   if (!params.has("code")) throw new Error("That URL has no code parameter.");
-  if (!state || params.get("state") !== state) throw new Error("That URL is from a different login attempt.");
   await requestToken({
     grant_type: "authorization_code",
     code: params.get("code"),
