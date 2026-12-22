@@ -57,7 +57,7 @@ const setStatus = (text) => { $("status").textContent = text; };
 
 // ---- Auth (PKCE) ----
 
-const deployed = (location.origin + location.pathname).replace(/\/$/, "") === REDIRECT_URI;
+const deployed = location.href.startsWith(REDIRECT_URI);
 let authUrl;
 let popup;
 
@@ -454,8 +454,9 @@ function tick() {
 async function main() {
   if (new URLSearchParams(location.search).has("code") || new URLSearchParams(location.search).has("error")) {
     if (!sessionStorage.getItem("pending")) {
-      // Login was started from a dev copy of the page, which needs this URL.
-      setStatus("Copy this page's full URL and paste it into the SpitSpot page you logged in from.");
+      // Login was started from a dev copy of the page, or from a malicious one that wants this URL.
+      // The dev copy says what to do with it, so don't tell a victim to hand it over.
+      setStatus("This login wasn't started from this page.");
       return;
     }
     const url = location.href;

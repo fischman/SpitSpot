@@ -1,4 +1,4 @@
-# [SpitSpot](https://fischman.github.io/SpitSpot)
+# [SpitSpot](https://spotspit.github.io/)
 
 Karaoke-style, time-synced lyrics for whatever is playing on your Spotify.
 
