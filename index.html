@@ -38,7 +38,7 @@
   <button id="open">Log in with Spotify</button>
   <form id="paste" hidden>
     After approving, copy the full URL of the page the popup lands on (it may be a 404) and paste it here:
-    <input id="url" required autocomplete="off" placeholder="https://fischman.github.io/SpitSpot?code=...">
+    <input id="url" required autocomplete="off" placeholder="https://spotspit.github.io/?code=...">
     <button>Continue</button>
   </form>
 </div>
@@ -47,7 +47,7 @@
 <script>
 "use strict";
 const CLIENT_ID = "1eea064d156d42b1ad5792b457540e70";
-const REDIRECT_URI = "https://fischman.github.io/SpitSpot";
+const REDIRECT_URI = "https://spotspit.github.io/";
 const POLL_MS = 10_000; // Spotify's quota is unpublished; its own polling example uses 10s.
 const MAX_RATE_LIMITS = 4; // Consecutive 429s before giving up.
 const DURATION_SLACK_S = 2;
