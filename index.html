@@ -445,7 +445,8 @@ function tick() {
     (current ?? units[0].line).scrollIntoView({ behavior: "smooth", block: "center" });
     activeLine = current;
   }
-  if (playing && next !== undefined) tickTimer = setTimeout(tick, Math.ceil(next - now));
+  // Clamped because setTimeout() can fire immediately if the delay overflows 32 bits.
+  if (playing && next !== undefined) tickTimer = setTimeout(tick, Math.min(Math.ceil(next - now), 2 ** 31 - 1));
 }
 
 // ---- Startup ----
