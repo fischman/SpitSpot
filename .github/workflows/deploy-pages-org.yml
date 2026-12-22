@@ -1,0 +1,48 @@
+name: Deploy to spotspit.github.io
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pages-org
+  cancel-in-progress: false
+jobs:
+  # Runs in the source repo: copy the branch to the deploy repo.
+  mirror:
+    if: github.repository == 'fischman/SpitSpot'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          install -m 600 /dev/null ~/key
+          echo "$KEY" > ~/key
+          export GIT_SSH_COMMAND="ssh -i ~/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git push --force git@github.com:spotspit/spotspit.github.io.git HEAD:refs/heads/main
+  # Runs in the deploy repo: publish to Pages.
+  deploy:
+    if: github.repository == 'spotspit/spotspit.github.io'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          reporting_interval: 500
