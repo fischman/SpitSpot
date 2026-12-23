@@ -16,8 +16,8 @@
   button { padding: 8px 20px; border: 0; border-radius: 20px; background: #1db954; color: #000; font: inherit; font-weight: bold; cursor: pointer; }
   #logout { position: absolute; top: 12px; right: 16px; padding: 4px 8px; background: none; color: #b3b3b3; font-weight: normal; }
   #login { margin: auto; padding: 16px; max-width: 600px; }
-  #paste { margin-top: 24px; }
-  #paste input { width: 100%; margin: 12px 0; padding: 10px; border: 1px solid #555; border-radius: 4px; background: #222; color: #fff; font: inherit; }
+  #login ul { margin: 16px 0 24px; padding-left: 20px; text-align: left; line-height: 1.5; }
+  #login a { color: #1db954; }
   #lyrics { flex: 1; overflow-y: auto; padding: 0 16px; font-size: clamp(24px, 5vw, 48px); font-weight: bold; line-height: 1.3; }
   #lyrics::before, #lyrics::after { content: ""; display: block; height: 40vh; }
   #lyrics p { margin: 0 0 .6em; color: #555; white-space: pre-wrap; }
@@ -35,12 +35,14 @@
   <button id="logout" hidden>Log out</button>
 </header>
 <div id="login" hidden>
+  <div>SpitSpot shows karaoke-style, time-synced lyrics for whatever is playing on your Spotify.</div>
+  <ul>
+    <li><b>Access requested:</b> permission to see what you're currently playing (<code>user-read-currently-playing</code>). You log in on Spotify's own site; SpitSpot never sees your password.</li>
+    <li><b>Token storage:</b> Spotify's access tokens are kept in this browser's local storage and sent only to Spotify. Logging out deletes them.</li>
+    <li><b>Lyrics:</b> the track's title, artist and duration are sent to <a href="https://lrclib.net">LRCLIB</a> to look them up.</li>
+    <li><b>Not affiliated with Spotify.</b> SpitSpot is an independent project; its <a href="https://github.com/fischman/SpitSpot">source code</a> is on GitHub.</li>
+  </ul>
   <button id="open">Log in with Spotify</button>
-  <form id="paste" hidden>
-    After approving, copy the full URL of the page the popup lands on (it may be a 404) and paste it here:
-    <input id="url" required autocomplete="off" placeholder="https://spotspit.github.io/?code=...">
-    <button>Continue</button>
-  </form>
 </div>
 <main id="lyrics" hidden></main>
 
@@ -57,23 +59,18 @@ const setStatus = (text) => { $("status").textContent = text; };
 
 // ---- Auth (PKCE) ----
 
-const deployed = location.href.startsWith(REDIRECT_URI);
-let authUrl;
-let popup;
-
 class LoginNeeded extends Error {}
 
 const base64url = (bytes) =>
   btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 const randomString = () => base64url(crypto.getRandomValues(new Uint8Array(48)));
 
-// Built before the click so that window.open() runs directly in the click handler.
-async function prepareLogin() {
+async function startLogin() {
   const verifier = randomString();
   const state = randomString();
   sessionStorage.setItem("pending", JSON.stringify({ verifier, state }));
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  authUrl = `https://accounts.spotify.com/authorize?${new URLSearchParams({
+  location.href = `https://accounts.spotify.com/authorize?${new URLSearchParams({
     client_id: CLIENT_ID,
     response_type: "code",
     redirect_uri: REDIRECT_URI,
@@ -113,13 +110,12 @@ function getToken(rejected) {
   });
 }
 
-async function finishLogin(url) {
-  const params = new URL(url).searchParams;
+async function finishLogin(params) {
   const { verifier, state } = JSON.parse(sessionStorage.getItem("pending")) ?? {};
   // Checked first because without a valid state, anyone could have written the other parameters.
-  if (!state || params.get("state") !== state) throw new Error("That URL is from a different login attempt.");
+  if (!state || params.get("state") !== state) throw new Error("This login wasn't started from this page.");
   if (params.has("error")) throw new Error(`Spotify login failed: ${params.get("error")}`);
-  if (!params.has("code")) throw new Error("That URL has no code parameter.");
+  if (!params.has("code")) throw new Error("Spotify's login response has no code.");
   await requestToken({
     grant_type: "authorization_code",
     code: params.get("code"),
@@ -136,9 +132,8 @@ async function showLogin(message) {
   showTrack(null);
   $("title").textContent = "SpitSpot";
   $("login").hidden = false;
-  $("lyrics").hidden = $("logout").hidden = $("resume").hidden = $("paste").hidden = true;
+  $("lyrics").hidden = $("logout").hidden = $("resume").hidden = true;
   setStatus(message);
-  await prepareLogin();
 }
 
 function showPlayer() {
@@ -148,33 +143,7 @@ function showPlayer() {
   poll();
 }
 
-$("open").onclick = () => {
-  if (deployed) {
-    location.href = authUrl;
-    return;
-  }
-  popup = window.open(authUrl, "spotify-auth", "width=500,height=700");
-  popup?.focus(); // A second click reuses the existing window.
-  setStatus(popup ? "" : "The popup was blocked. Allow popups and try again.");
-  $("paste").hidden = false;
-  $("url").focus();
-};
-
-$("paste").onsubmit = async (event) => {
-  event.preventDefault();
-  try {
-    await finishLogin($("url").value.trim());
-  } catch (e) {
-    if (e instanceof LoginNeeded) await showLogin(e.message);
-    else setStatus(e.message);
-    return;
-  } finally {
-    $("url").value = "";
-  }
-  popup?.close();
-  showPlayer();
-};
-
+$("open").onclick = startLogin;
 $("logout").onclick = () => showLogin("");
 
 // ---- Playback polling ----
@@ -452,17 +421,17 @@ function tick() {
 // ---- Startup ----
 
 async function main() {
-  if (new URLSearchParams(location.search).has("code") || new URLSearchParams(location.search).has("error")) {
+  const params = new URLSearchParams(location.search);
+  if (params.has("code") || params.has("error")) {
+    // Stripped even if the login is rejected below, so that a malicious page that started it can't ask the user for the URL.
+    history.replaceState(null, "", location.pathname);
     if (!sessionStorage.getItem("pending")) {
-      // Login was started from a dev copy of the page, or from a malicious one that wants this URL.
-      // The dev copy says what to do with it, so don't tell a victim to hand it over.
+      // Not showLogin(), which would let any link to this page log the user out.
       setStatus("This login wasn't started from this page.");
       return;
     }
-    const url = location.href;
-    history.replaceState(null, "", location.pathname);
     try {
-      await finishLogin(url);
+      await finishLogin(params);
     } catch (e) {
       await showLogin(e.message);
       return;
